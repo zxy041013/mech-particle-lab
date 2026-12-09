@@ -6,6 +6,8 @@
 import './styles.css';
 import { MECHANICAL_MODELS } from './models';
 import { ParticleEngine, ParticleRenderMode } from './engine/ParticleEngine';
+import { prebuildBuiltinParticles } from './engine/particlePrebuild';
+import { AdaptiveQuality } from './engine/AdaptiveQuality';
 import { GestureEngine } from './vision/GestureEngine';
 import {
   SnapRippleEffect,
@@ -14,8 +16,7 @@ import {
 import { DouyinDirectorRecorder } from './recorder/DouyinDirectorRecorder';
 import { HandPointerOverlayState, OverlayRenderer } from './ui/OverlayRenderer';
 import { SoundFX } from './audio/SoundFX';
-import { importModelFiles } from './importer/modelImporter';
-import { hydrateCustomModel } from './importer/meshSplitter';
+import { hydrateCustomModel } from './importer/customModel';
 import {
   deleteCustomModelRecord,
   loadAllCustomModelRecords,
@@ -33,6 +34,7 @@ import {
   GestureName,
   MechanicalModelDef,
   MechanicalPartMeta,
+  ParticleGeometryData,
   ShowcaseMode,
 } from './types';
 
@@ -128,6 +130,19 @@ class MechParticleApp {
   // FPS counter
   private fpsAccum = 0;
   private fpsFrames = 0;
+
+  // Adaptive render quality + optional performance beacon (?perf=1, logged by scripts/serve-lan.mjs)
+  private quality = new AdaptiveQuality();
+  private perfBeacon = false;
+  private perfFrames: number[] = [];
+  private perfElapsed = 0;
+  private gpuName = '';
+  /** While hands are steering the camera, follow them tightly instead of the slow cinematic ease */
+  private handDriveUntil = 0;
+  // 👌 pinch-drag rotation: release velocity for a short inertial glide ("fling")
+  private spinVelocity = 0;
+  private lastGrabDeltaAt = 0;
+  private wasGrabbing = false;
   private toastTimer = 0;
   private toastRemainingSec = 0;
 
@@ -180,12 +195,25 @@ class MechParticleApp {
     const params = this.applyQueryParams();
     this.isManualStep = params.get('manualStep') === '1';
 
+    // Only the first model is sampled up front; the others are generated in a Web Worker
+    // and uploaded as they arrive (or synchronously if the user switches to one earlier).
     this.engine = new ParticleEngine(
       this.glCanvas,
-      this.models,
+      [this.models[0]],
       this.isManualStep
     );
     this.engine.activeParticleCount = this.config.particleCount;
+    this.startBackgroundModelPrebuild();
+    this.perfBeacon = params.get('perf') === '1';
+    // ?mp=gpu runs hand tracking on the GPU delegate (default: CPU in a worker, see GestureEngine)
+    if (params.get('mp') === 'gpu') this.gestureEngine.preferredDelegate = 'GPU';
+    try {
+      const gl = this.engine.gl;
+      const info = gl.getExtension('WEBGL_debug_renderer_info');
+      this.gpuName = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+    } catch {
+      this.gpuName = 'unknown';
+    }
 
     this.overlay = new OverlayRenderer(
       this.overlayCanvas,
@@ -290,11 +318,60 @@ class MechParticleApp {
     }
   }
 
+  /** Particle buffers produced by the background worker, waiting to be uploaded in model order */
+  private prebuiltParticles = new Map<MechanicalModelDef, ParticleGeometryData>();
+
+  private startBackgroundModelPrebuild(): void {
+    const pending: number[] = [];
+    for (let i = 1; i < MECHANICAL_MODELS.length; i++) pending.push(i);
+
+    const fallback = () => {
+      // No worker (or it failed): upload the remaining models a moment after the first frames
+      window.setTimeout(() => this.ensureEngineModel(this.models.length - 1), 1200);
+    };
+    const started = prebuildBuiltinParticles(
+      pending,
+      this.engine.maxParticles,
+      (index, geom) => {
+        const def = MECHANICAL_MODELS[index];
+        if (!def) return;
+        // Ignore late results for models the user already forced a synchronous build of
+        if (this.models.indexOf(def) < this.engine.modelCount) return;
+        this.prebuiltParticles.set(def, geom);
+        this.flushReadyModels();
+      },
+      fallback
+    );
+    if (!started) fallback();
+  }
+
+  /** Upload, in order, every model whose particles are available without main-thread sampling */
+  private flushReadyModels(): void {
+    while (this.engine.modelCount < this.models.length) {
+      const def = this.models[this.engine.modelCount];
+      const prebuilt = this.prebuiltParticles.get(def);
+      // Imported models carry a stored buffer (cheap); built-ins wait for the worker
+      if (!prebuilt && !def.isCustom) break;
+      this.engine.addModel(def, prebuilt);
+      this.prebuiltParticles.delete(def);
+    }
+  }
+
+  /** Make sure models[0..idx] are on the GPU (engine indices must stay aligned with this.models) */
+  private ensureEngineModel(idx: number): void {
+    while (this.engine.modelCount <= idx && this.engine.modelCount < this.models.length) {
+      const def = this.models[this.engine.modelCount];
+      this.engine.addModel(def, this.prebuiltParticles.get(def));
+      this.prebuiltParticles.delete(def);
+    }
+  }
+
   public switchModel(idx: number, withVortex = true, reason?: string): void {
     const nextIdx =
       ((idx % this.models.length) + this.models.length) % this.models.length;
     if (nextIdx === this.modelIndex && withVortex) return;
     this.modelIndex = nextIdx;
+    this.ensureEngineModel(nextIdx);
     this.engine.setModelIndex(nextIdx, withVortex);
 
     const m = this.currentModel;
@@ -479,16 +556,30 @@ class MechParticleApp {
     this.elPDesc.textContent = part.principle;
     this.elPFormula.textContent = part.formula;
 
-    this.elPSpecs.innerHTML = part.specs
-      .map(
-        (s) =>
-          `<div class="spec-row"><span class="spec-key">${s.label}</span><span class="spec-val">${s.value}</span></div>`
-      )
-      .join('');
+    // specs / courses may come from an imported (untrusted) manifest: build DOM with textContent only
+    this.elPSpecs.replaceChildren(
+      ...part.specs.map((s) => {
+        const row = document.createElement('div');
+        row.className = 'spec-row';
+        const key = document.createElement('span');
+        key.className = 'spec-key';
+        key.textContent = s.label;
+        const val = document.createElement('span');
+        val.className = 'spec-val';
+        val.textContent = s.value;
+        row.append(key, val);
+        return row;
+      })
+    );
 
-    this.elPCourses.innerHTML = part.courses
-      .map((c) => `<span class="course-tag">《${c}》</span>`)
-      .join('');
+    this.elPCourses.replaceChildren(
+      ...part.courses.map((c) => {
+        const tag = document.createElement('span');
+        tag.className = 'course-tag';
+        tag.textContent = `《${c}》`;
+        return tag;
+      })
+    );
 
     this.elPCounter.textContent = `${part.id + 1} / ${total}`;
   }
@@ -555,10 +646,10 @@ class MechParticleApp {
       const records = await loadAllCustomModelRecords();
       if (records.length === 0) return;
       for (const rec of records) {
-        const def = hydrateCustomModel(rec);
-        this.models.push(def);
-        this.engine.addModel(def);
+        this.models.push(hydrateCustomModel(rec));
       }
+      // Uploaded once the built-ins before them are on the GPU (keeps indices aligned)
+      this.flushReadyModels();
       this.renderModelSwitcherPills();
     } catch {
       // ignore IndexedDB restoration errors gracefully
@@ -576,13 +667,17 @@ class MechParticleApp {
     this.elImportBtn.querySelector('span:last-child')!.textContent = '解析中…';
 
     try {
+      // three.js loaders + OpenCASCADE glue live in a separate chunk, fetched only on first import
+      this.showToast('⚙️ 正在加载本地模型解析器…', 6.0);
+      const { importModelFiles } = await this.loadImporter();
       const res = await importModelFiles(files, (stage) => {
         this.showToast(`⚙️ ${stage}`, 6.0);
       });
 
       const def = hydrateCustomModel(res.record);
-      const newIdx = this.engine.addModel(def);
       this.models.push(def);
+      const newIdx = this.models.length - 1;
+      this.ensureEngineModel(newIdx);
       await saveCustomModelRecord(res.record);
       this.renderModelSwitcherPills();
 
@@ -626,7 +721,10 @@ class MechParticleApp {
     if (!target?.isCustom) return;
 
     await deleteCustomModelRecord(target.id);
-    this.engine.removeModel(idx);
+    if (idx < this.engine.modelCount) {
+      this.engine.removeModel(idx);
+    }
+    this.prebuiltParticles.delete(target);
     this.models.splice(idx, 1);
 
     if (this.modelIndex >= this.models.length) {
@@ -635,6 +733,7 @@ class MechParticleApp {
       this.modelIndex--;
     }
 
+    this.ensureEngineModel(this.modelIndex);
     this.engine.setModelIndex(this.modelIndex, true);
     this.clearPartSelection();
     this.renderModelSwitcherPills();
@@ -642,7 +741,26 @@ class MechParticleApp {
     this.showToast(`已移除自定义模型「${target.name}」`);
   }
 
+  private importerModule: Promise<typeof import('./importer/modelImporter')> | null = null;
+
+  /** Lazy-load (and cache) the heavy import pipeline; retry on next call if the chunk failed to load */
+  private loadImporter(): Promise<typeof import('./importer/modelImporter')> {
+    if (!this.importerModule) {
+      this.importerModule = import('./importer/modelImporter').catch((err) => {
+        this.importerModule = null;
+        throw err;
+      });
+    }
+    return this.importerModule;
+  }
+
   private bindImportAndDragDrop(): void {
+    // Warm the importer chunk as soon as the user shows intent (hover button / start dragging a file)
+    const warmImporter = () => {
+      void this.loadImporter().catch(() => undefined);
+    };
+    this.elImportBtn.addEventListener('pointerenter', warmImporter, { once: true });
+
     this.elImportBtn.addEventListener('click', () => {
       this.elFileInput.click();
     });
@@ -656,6 +774,7 @@ class MechParticleApp {
     window.addEventListener('dragenter', (e) => {
       if (!e.dataTransfer?.types?.includes('Files')) return;
       e.preventDefault();
+      warmImporter();
       this.dragDepth++;
       this.elDropOverlay.classList.remove('hidden');
     });
@@ -700,8 +819,30 @@ class MechParticleApp {
     $('chip-open').classList.toggle('active', this.mode === 'exploded');
     $('chip-backhand').classList.toggle('active', this.mode === 'slow_explain');
 
-    const hints =
-      this.mode === 'assembled'
+    // With the camera on, teach the hand gestures; otherwise the mouse / keyboard equivalents
+    const handHints = this.gestureEngine.isRunning;
+    const hints = handHints
+      ? this.mode === 'assembled'
+        ? [
+            ['👌 捏住拖动', '像抓住模型一样转动（松手会顺势滑一下）'],
+            ['✌️ 剪刀手上下移', '向上放大、向下缩小'],
+            ['张开手 / 反手', '分层拆解爆炸图或 0.22× 慢速讲解'],
+            ['打响指', '20 万粒子涡旋切换下一机械模型'],
+          ]
+        : this.mode === 'exploded'
+          ? [
+              ['👌 捏住拖动', '旋转整机；选中零件时只转该零件'],
+              ['✌️ 剪刀手上下移', '向上放大、向下缩小'],
+              ['☝️ 食指指向', '悬停或捏合选中零件看原理'],
+              ['握拳', '立即聚合装配，恢复全速啮合'],
+            ]
+          : [
+              ['👌 捏住拖动', '转动当前讲解的零件'],
+              ['✌️ 剪刀手上下移', '放大缩小看细节'],
+              ['握拳', '退出慢速讲解并重新装配'],
+              ['打响指', '涡旋重组切换下一个机构'],
+            ]
+      : this.mode === 'assembled'
         ? [
             ['单击 3D 零件', '直接选中聚焦、左右把玩并看介绍'],
             ['拖拽 / A·D 键', '360° 左右转动整机或当前零件'],
@@ -711,7 +852,7 @@ class MechParticleApp {
         : this.mode === 'exploded'
           ? [
               ['单击任意零件', '高亮聚焦并打开原理介绍与单独旋转'],
-              ['左右拖拽 / 挥手', '360° 旋转当前零件或整机视角'],
+              ['左右拖拽 / 滚轮', '360° 旋转与缩放当前零件或整机'],
               ['握拳', '立即聚合装配，恢复全速啮合'],
               ['打响指', '切换至下一个机械专业展品'],
             ]
@@ -1024,14 +1165,13 @@ class MechParticleApp {
     this.bindSlider('cfg-particles', 'val-particles', (v) => {
       const count = Math.round(v);
       this.config.particleCount = count;
-      this.engine.activeParticleCount = count;
-      this.elPerfCount.textContent = `${Math.round(count / 1000)}k`;
+      this.applyQualityLevel();
       return `${Math.round(count / 10000)}万`;
     });
 
     $('btn-reset-cfg').addEventListener('click', () => {
       this.config = { ...DEFAULT_GESTURE_CONFIG };
-      this.engine.activeParticleCount = this.config.particleCount;
+      this.applyQualityLevel();
       this.syncSlidersFromConfig();
       this.syncModeUI();
       this.showToast('已恢复推荐手势防误触阈值');
@@ -1195,7 +1335,8 @@ class MechParticleApp {
       'val-particles',
       `${Math.round(this.config.particleCount / 10000)}万`
     );
-    this.elPerfCount.textContent = `${Math.round(this.config.particleCount / 1000)}k`;
+    // Show what is actually rendered (adaptive quality may cap the slider value)
+    this.elPerfCount.textContent = `${Math.round(this.engine.activeParticleCount / 1000)}k`;
     document.documentElement.style.setProperty('--cam-opacity', String(this.config.cameraOpacity));
   }
 
@@ -1218,6 +1359,7 @@ class MechParticleApp {
       label.textContent = '开启手势';
       this.elGestureText.textContent = '待机（可键鼠操作）';
       this.showToast('摄像头手势识别已关闭');
+      this.syncModeUI();
       return;
     }
 
@@ -1229,7 +1371,8 @@ class MechParticleApp {
       btn.classList.add('cam-live');
       label.textContent = '手势运行中';
       this.elGestureText.textContent = '已就绪 · 请伸手';
-      this.showToast('🖐️ MediaPipe 21 关键点手势引擎已就绪');
+      this.showToast('🖐️ 手势已就绪 · 👌 捏住拖动旋转 · ✌️ 剪刀手上下缩放', 3.2);
+      this.syncModeUI();
     } catch (err) {
       const msg = err instanceof Error ? err.message : '无法打开摄像头';
       label.textContent = '开启手势';
@@ -1419,6 +1562,8 @@ class MechParticleApp {
       BACKHAND: '反手 · 慢速讲解',
       TWO_HANDS: '双手 · 缩放旋转',
       POINT: '食指 · 瞄准选件',
+      PINCH_ROTATE: '👌 捏住拖动 · 旋转',
+      V_ZOOM: '✌️ 剪刀手上下 · 缩放',
     };
     this.elGestureText.textContent = gestureLabelMap[gestureRes.activeGesture];
   }
@@ -1598,43 +1743,93 @@ class MechParticleApp {
         this.prevSingleHandPos = null;
         this.pointerHoverPartId = null;
         this.pointerDwellSec = 0;
+        this.handDriveUntil = this.simWallTime + 0.3;
         this.targetZoom = Math.max(3.6, Math.min(10.5, this.targetZoom - gestureRes.twoHandScaleDelta));
         this.targetYaw += gestureRes.twoHandYawDelta;
         this.targetPitch = Math.max(-1.0, Math.min(1.0, this.targetPitch + gestureRes.twoHandPitchDelta));
-      } else if (gestureRes.singleHandOffset) {
+      } else if (gestureRes.activeGesture === 'PINCH_ROTATE') {
+        // 👌 Grab-and-turn: the pinch point drags the model (or the selected part) like a mouse drag
+        this.prevSingleHandPos = null;
         this.pointerHoverPartId = null;
         this.pointerDwellSec = 0;
+        const d = gestureRes.grabDelta;
+        if (d && !this.isDragging) {
+          this.handDriveUntil = this.simWallTime + 0.3;
+          if (this.viewPresetLocked) {
+            this.viewPresetLocked = false;
+            this.syncViewPresetButtons(null);
+          }
+          if (this.selectedPartId !== null && this.inspectRotateMode === 'part') {
+            this.targetPartYaw += d.x * 8.0;
+            this.targetPartPitch = Math.max(-1.25, Math.min(1.25, this.targetPartPitch + d.y * 4.0));
+          } else {
+            const dYaw = -d.x * 7.0;
+            this.targetYaw += dYaw;
+            this.targetPitch = Math.max(-1.2, Math.min(1.2, this.targetPitch + d.y * 3.4));
+            const since = Math.max(1 / 60, this.simWallTime - this.lastGrabDeltaAt);
+            this.spinVelocity = 0.55 * this.spinVelocity + 0.45 * (dYaw / since);
+            this.lastGrabDeltaAt = this.simWallTime;
+          }
+        }
+        // Holding still while pinched bleeds off the fling velocity
+        this.spinVelocity *= Math.exp(-dt * 6);
+        if (gestureRes.grabPoint) {
+          handPointer = {
+            x: gestureRes.grabPoint.x * window.innerWidth,
+            y: gestureRes.grabPoint.y * window.innerHeight,
+            hoverPartName: '拖动旋转',
+            hoverAccent: '#ffc848',
+            dwellProgress: 0,
+            clickFlash: 0,
+          };
+        }
+      } else if (gestureRes.activeGesture === 'V_ZOOM') {
+        // ✌️ Raise the V to zoom in, lower it to zoom out
+        this.prevSingleHandPos = null;
+        this.pointerHoverPartId = null;
+        this.pointerDwellSec = 0;
+        if (gestureRes.zoomDelta !== 0) {
+          this.handDriveUntil = this.simWallTime + 0.3;
+          this.targetZoom = Math.max(3.6, Math.min(10.5, this.targetZoom - gestureRes.zoomDelta));
+        }
+        if (gestureRes.zoomPoint) {
+          handPointer = {
+            x: gestureRes.zoomPoint.x * window.innerWidth,
+            y: gestureRes.zoomPoint.y * window.innerHeight,
+            hoverPartName: '上移放大 · 下移缩小',
+            hoverAccent: '#38ebd6',
+            dwellProgress: 0,
+            clickFlash: 0,
+          };
+        }
+      } else if (gestureRes.singleHandOffset) {
+        // Other single-hand poses (fist / open palm / back of hand) no longer drift the view:
+        // rotation is now the explicit 👌 pinch-drag gesture. The hand still "pushes" particles.
+        this.pointerHoverPartId = null;
+        this.pointerDwellSec = 0;
+        this.prevSingleHandPos = null;
         const hx = gestureRes.singleHandOffset.x;
         const hy = gestureRes.singleHandOffset.y;
         handWorld = [hx * 2.1, -hy * 1.6, 0.35];
         handStrength = gestureRes.activeGesture === 'OPEN_PALM' ? 0.55 : 0.25;
-        if (!this.isDragging) {
-          // Continuous 360° left/right hand-swipe rotation (supports both whole machine & selected single part!)
-          if (this.prevSingleHandPos) {
-            const dhx = hx - this.prevSingleHandPos.x;
-            const dhy = hy - this.prevSingleHandPos.y;
-            if (Math.abs(dhx) > 0.004) {
-              if (this.selectedPartId !== null && this.inspectRotateMode === 'part') {
-                this.targetPartYaw += dhx * 3.2;
-              } else {
-                this.targetYaw -= dhx * 2.8;
-              }
-            }
-            if (Math.abs(dhy) > 0.006) {
-              if (this.selectedPartId !== null && this.inspectRotateMode === 'part') {
-                this.targetPartPitch = Math.max(-1.1, Math.min(1.1, this.targetPartPitch + dhy * 1.6));
-              } else {
-                this.targetPitch = Math.max(-0.95, Math.min(0.95, this.targetPitch + dhy * 1.3));
-              }
-            }
-          }
-          this.prevSingleHandPos = { x: hx, y: hy };
-        }
       } else {
         this.prevSingleHandPos = null;
         this.pointerHoverPartId = null;
         this.pointerDwellSec = 0;
       }
+
+      // Letting go of a 👌 drag mid-swing keeps the model turning briefly, then it eases to a stop
+      const grabbing = gestureRes.activeGesture === 'PINCH_ROTATE';
+      if (this.wasGrabbing && !grabbing && Math.abs(this.spinVelocity) < 0.6) {
+        this.spinVelocity = 0; // released while (almost) still: no fling
+      }
+      if (!grabbing && Math.abs(this.spinVelocity) > 0.02) {
+        this.targetYaw += this.spinVelocity * dt;
+        this.spinVelocity *= Math.exp(-dt * 3.2);
+      } else if (!grabbing) {
+        this.spinVelocity = 0;
+      }
+      this.wasGrabbing = grabbing;
     }
 
     if (this.pointerClickFlash > 0.01) {
@@ -1674,14 +1869,16 @@ class MechParticleApp {
       this.targetYaw += dt * 0.075;
     }
 
-    // Critically damped smoothing
-    const ease = 1 - Math.exp(-dt * 6.8);
+    // Critically damped smoothing. Hand-driven camera moves use a ~70 ms time constant instead of
+    // ~150 ms: the landmarks are already filtered, so a second slow filter only added lag.
+    const handDriving = this.simWallTime < this.handDriveUntil;
+    const ease = 1 - Math.exp(-dt * (handDriving ? 14 : 6.8));
     this.yaw += (this.targetYaw - this.yaw) * ease;
     this.pitch += (this.targetPitch - this.pitch) * ease;
     this.zoom += (this.targetZoom - this.zoom) * ease;
     this.partYaw += (this.targetPartYaw - this.partYaw) * ease;
     this.partPitch += (this.targetPartPitch - this.partPitch) * ease;
-    this.explode += (this.targetExplode - this.explode) * (1 - Math.exp(-dt * 4.8));
+    this.explode += (this.targetExplode - this.explode) * (1 - Math.exp(-dt * 6.0));
     this.speedFactor += (this.targetSpeedFactor - this.speedFactor) * (1 - Math.exp(-dt * 5.0));
     this.kinematicTime += dt * this.speedFactor * this.config.kinematicSpeed;
 
@@ -1755,8 +1952,48 @@ class MechParticleApp {
     return virtualFinished;
   }
 
+  /** Apply the adaptive quality cap together with the user's particle slider */
+  private applyQualityLevel(): void {
+    const lv = this.quality.current;
+    this.engine.setPixelRatioCap(lv.dprCap);
+    const count = Math.min(this.config.particleCount, lv.particleCap);
+    this.engine.activeParticleCount = count;
+    this.elPerfCount.textContent = `${Math.round(count / 1000)}k`;
+  }
+
+  private sendPerfBeacon(): void {
+    const frames = this.perfFrames.slice().sort((a, b) => a - b);
+    const secs = this.perfElapsed;
+    const det = this.gestureEngine.takeDetectStats();
+    const payload = {
+      fps: +(frames.length / secs).toFixed(1),
+      frameP95Ms: +((frames[Math.floor(frames.length * 0.95)] ?? 0) * 1000).toFixed(1),
+      frameMaxMs: +((frames[frames.length - 1] ?? 0) * 1000).toFixed(1),
+      detectAvgMs: +det.avgMs.toFixed(1),
+      detectMaxMs: +det.maxMs.toFixed(1),
+      detectHz: +(det.frames / secs).toFixed(1),
+      delegate: this.gestureEngine.isRunning ? this.gestureEngine.delegate : 'off',
+      gesture: this.lastAppliedGesture,
+      particles: this.engine.activeParticleCount,
+      dpr: this.engine.pixelRatio,
+      quality: this.quality.level,
+      canvas: `${this.glCanvas.width}x${this.glCanvas.height}`,
+      render: this.renderMode,
+      gpu: this.gpuName,
+    };
+    this.perfFrames = [];
+    this.perfElapsed = 0;
+    void fetch('./__perf', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+    }).catch(() => undefined);
+  }
+
   private loop = (nowMs: number): void => {
-    const dt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) / 1000));
+    const rawSec = Math.max(0.001, (nowMs - this.lastFrameMs) / 1000);
+    const dt = Math.min(0.05, rawSec);
     this.lastFrameMs = nowMs;
 
     this.fpsAccum += dt;
@@ -1766,6 +2003,20 @@ class MechParticleApp {
       this.elPerfFps.textContent = `${fps} FPS`;
       this.fpsAccum = 0;
       this.fpsFrames = 0;
+    }
+
+    if (this.quality.update(rawSec)) {
+      this.applyQualityLevel();
+      this.showToast(
+        `⚡ 帧率偏低，已自动调整画质保持流畅（${Math.round(this.engine.activeParticleCount / 10000)} 万粒子）`,
+        2.6
+      );
+    }
+
+    if (this.perfBeacon) {
+      this.perfFrames.push(rawSec);
+      this.perfElapsed += rawSec;
+      if (this.perfElapsed >= 2) this.sendPerfBeacon();
     }
 
     if (this.recorder.isRecording) {

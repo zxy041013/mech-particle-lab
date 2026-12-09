@@ -9,6 +9,11 @@ export default defineConfig({
     port: 5173,
     strictPort: false,
   },
+  // Workers are created as module workers ({ type: 'module' }); MediaPipe's worker loads its WASM
+  // glue with a dynamic import(), so emit them as ES modules rather than the default IIFE.
+  worker: {
+    format: 'es',
+  },
   build: {
     target: 'es2022',
     rollupOptions: {

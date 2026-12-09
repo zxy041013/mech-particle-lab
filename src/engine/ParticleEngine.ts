@@ -1,5 +1,5 @@
 /** Copyright (c) 2026 zxy041013 (https://github.com/zxy041013/mech-particle-lab) | SPDX-License-Identifier: AGPL-3.0-or-later */
-import { MAX_PART_MATRICES, MechanicalModelDef } from '../types';
+import { MAX_PART_MATRICES, MechanicalModelDef, ParticleGeometryData } from '../types';
 import {
   copyMat4,
   createMat4,
@@ -347,6 +347,8 @@ export class ParticleEngine {
   private width = 1280;
   private height = 720;
   private dpr = 1;
+  /** Upper bound for the canvas pixel ratio; lowered by adaptive quality on slower GPUs */
+  private dprCap = 2;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -370,8 +372,12 @@ export class ParticleEngine {
 
     this.initPrograms();
     this.dynamicVBOs = this.initDynamicBuffers();
-    for (const model of models) {
-      this.addModel(model);
+    // Generate the first model's 200k particles once and reuse them for both the GPU target buffer
+    // and the initial dynamic positions (previously buildParticles ran twice for model 0).
+    const firstGeom = models[0].buildParticles(MAX_PARTICLES);
+    this.addModel(models[0], firstGeom);
+    for (let i = 1; i < models.length; i++) {
+      this.addModel(models[i]);
     }
     this.initReticle();
 
@@ -379,7 +385,12 @@ export class ParticleEngine {
     this.resize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight);
 
     models[0].updateKinematics(0, 0, this.partMatrices);
-    this.seedInitialPositions(models[0]);
+    this.seedInitialPositions(firstGeom);
+  }
+
+  /** Number of models whose particle buffers are already uploaded to the GPU */
+  public get modelCount(): number {
+    return this.targetVBOs.length;
   }
 
   private compileShader(type: number, src: string): WebGLShader {
@@ -464,10 +475,9 @@ export class ParticleEngine {
     return [bufA, bufB];
   }
 
-  private seedInitialPositions(firstModel: MechanicalModelDef): void {
+  private seedInitialPositions(geom: ParticleGeometryData): void {
     const gl = this.gl;
     const initData = new Float32Array(MAX_PARTICLES * DYNAMIC_STRIDE);
-    const geom = firstModel.buildParticles(MAX_PARTICLES);
     const src = geom.data;
 
     for (let i = 0; i < MAX_PARTICLES; i++) {
@@ -501,13 +511,16 @@ export class ParticleEngine {
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
-  /** Dynamically upload a new procedural or imported model VBO + VAOs at runtime */
-  public addModel(model: MechanicalModelDef): number {
+  /**
+   * Dynamically upload a new procedural or imported model VBO + VAOs at runtime.
+   * Pass `prebuilt` when the particles were already generated (e.g. in a Web Worker).
+   */
+  public addModel(model: MechanicalModelDef, prebuilt?: ParticleGeometryData): number {
     const gl = this.gl;
     const dynBytes = DYNAMIC_STRIDE * 4;
     const tgtBytes = PARTICLE_STRIDE * 4;
 
-    const geom = model.buildParticles(MAX_PARTICLES);
+    const geom = prebuilt ?? model.buildParticles(MAX_PARTICLES);
     const tgtVBO = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, tgtVBO);
     gl.bufferData(gl.ARRAY_BUFFER, geom.data, gl.STATIC_DRAW);
@@ -818,8 +831,21 @@ export class ParticleEngine {
     }
   }
 
+  /** Cap the render resolution (fill-rate is the main cost of 200k point sprites on laptop GPUs) */
+  public setPixelRatioCap(cap: number): void {
+    const next = Math.max(0.75, Math.min(2, cap));
+    if (Math.abs(next - this.dprCap) < 0.01) return;
+    this.dprCap = next;
+    this.resize(this.width, this.height);
+  }
+
+  /** Pixel ratio currently used for the WebGL canvas */
+  public get pixelRatio(): number {
+    return this.dpr;
+  }
+
   public resize(cssW: number, cssH: number): void {
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.dpr = Math.min(window.devicePixelRatio || 1, this.dprCap);
     this.width = Math.max(1, Math.floor(cssW));
     this.height = Math.max(1, Math.floor(cssH));
     const canvas = this.gl.canvas as HTMLCanvasElement;
@@ -917,7 +943,8 @@ export class ParticleEngine {
     const dt = Math.min(0.033, Math.max(0.001, opts.dt));
 
     if (this.morphPulse > 0.001) {
-      this.morphPulse = Math.max(0, this.morphPulse - dt * 1.18);
+      // ~0.6 s vortex (was ~0.85 s) so a model switch reads as a response, not a wait
+      this.morphPulse = Math.max(0, this.morphPulse - dt * 1.6);
     } else {
       this.morphPulse = 0;
     }

@@ -7,7 +7,11 @@ export type GestureName =
   | 'SNAP'
   | 'BACKHAND'
   | 'TWO_HANDS'
-  | 'POINT';
+  | 'POINT'
+  /** 👌 thumb + index pinched, other fingers open: drag to rotate */
+  | 'PINCH_ROTATE'
+  /** ✌️ index + middle up, ring + pinky folded: move up / down to zoom */
+  | 'V_ZOOM';
 
 export type ShowcaseMode = 'assembled' | 'exploded' | 'slow_explain';
 
@@ -152,6 +156,14 @@ export interface GestureFrameResult {
   pointerPos: { x: number; y: number } | null;
   /** Rising-edge instant click when pinching thumb + index while aiming */
   pointerPinchClick: boolean;
+  /** 👌 PINCH_ROTATE: movement of the pinch point since the previous webcam frame (normalized, mirrored) */
+  grabDelta: { x: number; y: number } | null;
+  /** 👌 PINCH_ROTATE: current pinch point (normalized), for the on-screen grab cursor */
+  grabPoint: { x: number; y: number } | null;
+  /** ✌️ V_ZOOM: upward hand movement since the previous webcam frame (+ = zoom in) */
+  zoomDelta: number;
+  /** ✌️ V_ZOOM: current point between the two raised fingertips (normalized) */
+  zoomPoint: { x: number; y: number } | null;
 }
 
 export const DEFAULT_GESTURE_CONFIG: GestureConfig = {
@@ -159,7 +171,7 @@ export const DEFAULT_GESTURE_CONFIG: GestureConfig = {
   openThreshold: 0.72,
   snapPinchDist: 0.30,
   snapVelocity: 1.55,
-  holdMs: 180,
+  holdMs: 120,
   kinematicSpeed: 1.0,
   cameraOpacity: 0.24,
   particleCount: 200000,

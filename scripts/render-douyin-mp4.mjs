@@ -1,5 +1,6 @@
 import { chromium } from 'playwright-core';
 import ffmpegPath from 'ffmpeg-static';
+import { createServer } from 'vite';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,14 +9,22 @@ const WIDTH = 1920;
 const HEIGHT = 1080;
 const FPS = 30;
 const DURATION_SEC = 30.0;
-const TOTAL_FRAMES = Math.round(DURATION_SEC * FPS); // 900 exact frames
+// 900 exact frames. Optional RENDER_FRAMES=60 renders only the first N frames (quick smoke test).
+const TOTAL_FRAMES = Math.max(
+  1,
+  Math.min(Math.round(DURATION_SEC * FPS), Number(process.env.RENDER_FRAMES) || Infinity)
+);
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const OUT_DIR = path.join(ROOT, 'output');
-const OUT_MP4 = path.join(OUT_DIR, 'mechlab-douyin-16x9.mp4');
+// Optional RENDER_OUT=path/to/file.mp4 writes somewhere else instead of overwriting the tracked demo video
+const OUT_MP4 = process.env.RENDER_OUT
+  ? path.resolve(process.env.RENDER_OUT)
+  : path.join(OUT_DIR, 'mechlab-douyin-16x9.mp4');
 const TMP_WAV = path.join(OUT_DIR, '_soundtrack.wav');
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
+fs.mkdirSync(path.dirname(OUT_MP4), { recursive: true });
 
 /**
  * Synthesizes a 30.0s studio stereo 44.1kHz WAV track with:
@@ -160,18 +169,116 @@ function generateSynchronizedSoundtrackWav(outPath) {
   fs.writeFileSync(outPath, buf);
 }
 
+/**
+ * Locate a Chromium-based browser for headless rendering.
+ * Order: CHROME_PATH env var -> per-OS Chrome / Edge / Chromium install locations.
+ */
+function findBrowserExecutable() {
+  const fromEnv = process.env.CHROME_PATH;
+  if (fromEnv) {
+    if (fs.existsSync(fromEnv)) return fromEnv;
+    throw new Error(`CHROME_PATH 指向的浏览器不存在：${fromEnv}`);
+  }
+
+  const env = process.env;
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          env.PROGRAMFILES && path.join(env.PROGRAMFILES, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          env['PROGRAMFILES(X86)'] && path.join(env['PROGRAMFILES(X86)'], 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          env['PROGRAMFILES(X86)'] && path.join(env['PROGRAMFILES(X86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+          env.PROGRAMFILES && path.join(env.PROGRAMFILES, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        ]
+      : process.platform === 'darwin'
+        ? [
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+            '/Applications/Chromium.app/Contents/MacOS/Chromium',
+          ]
+        : [
+            '/usr/bin/google-chrome',
+            '/usr/bin/google-chrome-stable',
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/usr/bin/microsoft-edge',
+          ];
+
+  const found = candidates.filter(Boolean).find((p) => fs.existsSync(p));
+  if (!found) {
+    throw new Error(
+      '未找到 Chrome / Edge / Chromium。请安装其中之一，或设置环境变量 CHROME_PATH 指向浏览器可执行文件。'
+    );
+  }
+  return found;
+}
+
+/**
+ * GPU backend for WebGL2 in headless mode: D3D11 on Windows, Metal on macOS, Chrome's default elsewhere.
+ * Override with ANGLE_BACKEND (e.g. `swiftshader` for software rendering on a GPU-less Linux box / CI).
+ */
+function angleArgs() {
+  const backend =
+    process.env.ANGLE_BACKEND ||
+    (process.platform === 'win32' ? 'd3d11' : process.platform === 'darwin' ? 'metal' : '');
+  if (!backend) return [];
+  const args = ['--use-gl=angle', `--use-angle=${backend}`];
+  // Recent Chrome only allows software WebGL with an explicit opt-in flag
+  if (backend === 'swiftshader') args.push('--enable-unsafe-swiftshader');
+  return args;
+}
+
+/**
+ * Use MECHLAB_URL if given (e.g. an already running `npm run dev`); otherwise start a private
+ * Vite dev server for this render so `npm run render:douyin` works on its own.
+ */
+async function resolveAppUrl() {
+  if (process.env.MECHLAB_URL) {
+    return { baseUrl: process.env.MECHLAB_URL, close: async () => {} };
+  }
+  const server = await createServer({
+    root: ROOT,
+    logLevel: 'warn',
+    server: { host: '127.0.0.1', port: 5174, strictPort: false },
+  });
+  await server.listen();
+  const baseUrl = server.resolvedUrls?.local?.[0];
+  if (!baseUrl) {
+    await server.close();
+    throw new Error('Vite 开发服务器启动失败（没有可用的本地地址）');
+  }
+  return { baseUrl, close: () => server.close() };
+}
+
 async function main() {
   console.log('1/3 Generating 30s synchronized mechanical foley & ambient soundtrack...');
   generateSynchronizedSoundtrackWav(TMP_WAV);
 
-  console.log('2/3 Launching hardware-accelerated Chrome (1920x1080) & ffmpeg encoder...');
-  const chromeExe = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const app = await resolveAppUrl();
+  let browser;
+  try {
+    await renderFrames(app.baseUrl, (b) => {
+      browser = b;
+    });
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    await app.close().catch(() => {});
+    fs.rmSync(TMP_WAV, { force: true });
+  }
+
+  const stat = fs.statSync(OUT_MP4);
+  console.log(`3/3 DONE! Exported ${OUT_MP4} (${(stat.size / (1024 * 1024)).toFixed(2)} MB)`);
+}
+
+async function renderFrames(baseUrl, onBrowser) {
+  const executablePath = findBrowserExecutable();
+  console.log(`2/3 Launching headless ${path.basename(executablePath)} (1920x1080) & ffmpeg encoder...`);
+  console.log(`    App: ${baseUrl}`);
   const browser = await chromium.launch({
-    executablePath: chromeExe,
+    executablePath,
     headless: true,
     args: [
-      '--use-gl=angle',
-      '--use-angle=metal',
+      ...angleArgs(),
       '--enable-webgl',
       '--ignore-gpu-blocklist',
       '--disable-background-timer-throttling',
@@ -179,6 +286,7 @@ async function main() {
       `--window-size=${WIDTH},${HEIGHT}`,
     ],
   });
+  onBrowser(browser);
 
   const context = await browser.newContext({
     viewport: { width: WIDTH, height: HEIGHT },
@@ -190,7 +298,10 @@ async function main() {
     if (msg.type() === 'error') console.error('[Browser Error]', msg.text());
   });
 
-  await page.goto('http://127.0.0.1:5173/?virtualShow=1&manualStep=1', {
+  const target = new URL(baseUrl);
+  target.searchParams.set('virtualShow', '1');
+  target.searchParams.set('manualStep', '1');
+  await page.goto(target.toString(), {
     waitUntil: 'networkidle',
   });
   await page.waitForFunction(() => window.__mechReady === true, { timeout: 20000 });
@@ -263,13 +374,6 @@ async function main() {
 
   ffmpeg.stdin.end();
   await ffmpegDone;
-  await browser.close();
-
-  // Remove temp wav
-  fs.rmSync(TMP_WAV, { force: true });
-
-  const stat = fs.statSync(OUT_MP4);
-  console.log(`3/3 DONE! Exported ${OUT_MP4} (${(stat.size / (1024 * 1024)).toFixed(2)} MB)`);
 }
 
 main().catch((err) => {

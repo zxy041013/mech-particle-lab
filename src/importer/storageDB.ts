@@ -1,4 +1,4 @@
-import { CompiledCustomModelRecord } from './meshSplitter';
+import type { CompiledCustomModelRecord } from './customModel';
 
 const DB_NAME = 'mechlab_custom_models_v1';
 const STORE_NAME = 'models';

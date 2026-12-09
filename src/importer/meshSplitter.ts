@@ -2,13 +2,10 @@ import * as THREE from 'three';
 import {
   MAX_PART_MATRICES,
   MechLabManifest,
-  MechanicalModelDef,
   MechanicalPartMeta,
-  PartMotionSpec,
 } from '../types';
 import {
   ENGINEERING_PALETTE_HEX,
-  applyDeclarativePartMotion,
   hexToRGB,
 } from '../models/manifestSchema';
 import {
@@ -17,37 +14,15 @@ import {
   RGB,
   brightenRGB,
 } from '../models/primitives';
+import type { CompiledCustomModelRecord, CompiledPartRuntime } from './customModel';
+
+export type { CompiledCustomModelRecord, CompiledPartRuntime } from './customModel';
 
 export interface RawMeshPart {
   meshName: string;
   /** World-space triangle vertices: length = triCount * 9 */
   triangles: Float32Array;
   colorHex?: string;
-}
-
-export interface CompiledPartRuntime {
-  matrixIdx: number;
-  pivot: [number, number, number];
-  explodeVec: [number, number, number];
-  motion?: PartMotionSpec;
-}
-
-export interface CompiledCustomModelRecord {
-  id: string;
-  name: string;
-  category: string;
-  pipeline: string;
-  sourceFormat: string;
-  isSingleShellFallback: boolean;
-  defaultYaw: number;
-  defaultPitch: number;
-  defaultZoom: number;
-  accentDot: string;
-  parts: MechanicalPartMeta[];
-  runtimeParts: CompiledPartRuntime[];
-  particleBuffer: ArrayBuffer;
-  particleCount: number;
-  createdAt: number;
 }
 
 /**
@@ -681,47 +656,6 @@ export function compileAssemblyToParticleRecord(opts: {
     particleBuffer: shuffled.buffer as ArrayBuffer,
     particleCount,
     createdAt: Date.now(),
-  };
-}
-
-/**
- * Hydrate a CompiledCustomModelRecord (from fresh import or IndexedDB) into a live MechanicalModelDef.
- */
-export function hydrateCustomModel(record: CompiledCustomModelRecord): MechanicalModelDef {
-  const particleArray = new Float32Array(record.particleBuffer);
-  const runtimes = record.runtimeParts;
-
-  return {
-    id: record.id,
-    name: record.name,
-    category: record.category,
-    pipeline: record.pipeline,
-    defaultYaw: record.defaultYaw,
-    defaultPitch: record.defaultPitch,
-    defaultZoom: record.defaultZoom,
-    isCustom: true,
-    isSingleShellFallback: record.isSingleShellFallback,
-    sourceFormat: record.sourceFormat,
-    accentDot: record.accentDot,
-    parts: record.parts,
-    buildParticles: () => ({
-      data: particleArray,
-      particleCount: record.particleCount,
-    }),
-    updateKinematics: (timeSec: number, explode: number, outMatrices: Float32Array) => {
-      for (let i = 0; i < runtimes.length; i++) {
-        const rp = runtimes[i];
-        applyDeclarativePartMotion(
-          outMatrices,
-          rp.matrixIdx,
-          rp.pivot,
-          rp.explodeVec,
-          explode,
-          rp.motion,
-          timeSec
-        );
-      }
-    },
   };
 }
 

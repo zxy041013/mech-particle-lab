@@ -140,8 +140,13 @@ function escapeMdCell(text: string): string {
 }
 
 function escapeCsvCell(text: string): string {
-  const s = (text || '').replace(/\r?\n/g, ' ');
-  if (/[",]/.test(s)) {
+  let s = (text || '').replace(/\r?\n/g, ' ');
+  // CSV formula injection guard: Excel/WPS would evaluate cells starting with = + - @
+  // (part names/specs can come from an imported manifest), so force them to plain text.
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  if (/[",']/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;

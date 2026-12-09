@@ -36,7 +36,7 @@ const PARTS: MechanicalPartMeta[] = [
     anchorLocalPos: [-0.2, 0.18, 0.0],
     labelHint: [-1, -0.85],
     name: '顶置凸轮轴与正时链轮',
-    enName: 'DOHC Camshaft & Timing',
+    enName: 'SOHC Camshaft & Timing',
     shortTag: '凸轮轴 · 1:2 配气',
     accentColor: '#c27aff',
     principle:
@@ -389,13 +389,17 @@ function buildParticles(count: number): ParticleGeometryData {
     rInner: 0, rOuter: 0.062, length: 3.24,
     color: COL_CAM_VIOLET, matrixIdx: 12,
   });
-  // Camshaft 2:1 timing gear (36 teeth, 2x crank sprocket) at x = -1.68
+  // Camshaft 2:1 timing gear (36 teeth, 2x crank sprocket) at x = -1.68.
+  // Same chain pitch as the 18-tooth crank sprocket => pitch radius must also be 2x (0.21 -> 0.42).
   sampleSpurGearX(w, Math.floor(count * 0.034), {
-    cx: -1.68, pitchR: 0.34, teeth: 36, width: 0.12, boreR: 0.07, holes: 5,
+    cx: -1.68, pitchR: 0.42, teeth: 36, width: 0.12, boreR: 0.07, holes: 5,
     color: [0.84, 0.62, 1.0], matrixIdx: 12,
   });
-  // 8 Egg-shaped cam lobes (2 per cylinder, phased by firing order)
-  const camPhases = [0, 1.57, 3.14, 4.71];
+  // 8 egg-shaped cam lobes (2 per cylinder). The camshaft turns +θ/2, so a lobe with a larger phase
+  // reaches the follower earlier. Firing order 1-3-4-2 (180° crank apart = 90° cam apart) therefore needs
+  // cyl1 0°, cyl3 -90°, cyl4 -180°, cyl2 -270°. With the flat-plane crank this also puts the paired
+  // cylinders 1&4 and 2&3 exactly 180° apart on the cam, as on a real inline-4.
+  const camPhases = [0, Math.PI * 0.5, Math.PI * 1.5, Math.PI]; // index = cylinder 1..4
   for (let c = 0; c < 4; c++) {
     for (const lobeOff of [-0.12, 0.12]) {
       const lobeN = Math.floor(count * 0.0045);

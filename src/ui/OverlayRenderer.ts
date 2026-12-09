@@ -68,13 +68,19 @@ export class OverlayRenderer {
 
   /** Rebuild clickable engineering callout pill buttons whenever active model changes */
   public bindModelParts(parts: MechanicalPartMeta[]): void {
-    this.calloutLayer.innerHTML = '';
+    this.calloutLayer.replaceChildren();
     this.calloutEls = parts.map((part) => {
       const btn = document.createElement('button');
       btn.className = 'callout-pill';
       btn.type = 'button';
       btn.style.setProperty('--accent', part.accentColor);
-      btn.innerHTML = `<span class="callout-dot"></span><span class="callout-name">${part.shortTag}</span>`;
+      // Build with textContent: shortTag may come from an imported (untrusted) .mechlab.zip manifest
+      const dot = document.createElement('span');
+      dot.className = 'callout-dot';
+      const name = document.createElement('span');
+      name.className = 'callout-name';
+      name.textContent = part.shortTag;
+      btn.append(dot, name);
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         this.onSelectPart(part.id);

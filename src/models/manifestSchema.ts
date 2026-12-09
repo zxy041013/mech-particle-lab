@@ -33,6 +33,18 @@ export const ENGINEERING_PALETTE_HEX = [
   '#fb7185', // Thermal rose
 ];
 
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+/**
+ * Colors from imported manifests end up in inline styles (`--accent`, swatch background).
+ * Only plain #rgb / #rrggbb is allowed so a crafted package cannot inject url(...) beacons.
+ */
+export function sanitizeHexColor(input: unknown, fallback: string): string {
+  if (typeof input !== 'string') return fallback;
+  const s = input.trim();
+  return HEX_COLOR_RE.test(s) ? s : fallback;
+}
+
 export function hexToRGB(hex: string): [number, number, number] {
   const clean = hex.replace('#', '').trim();
   const full =
@@ -141,12 +153,20 @@ export function validateManifest(
         ? item.courses.map((c) => String(c).trim()).filter(Boolean)
         : undefined;
 
+      let accentColor: string | undefined;
+      if (typeof item.accentColor === 'string' && item.accentColor.trim()) {
+        accentColor = sanitizeHexColor(item.accentColor, '') || undefined;
+        if (!accentColor) {
+          warnings.push(`parts[${idx}].accentColor 不是 #RGB / #RRGGBB 颜色，已改用自动配色`);
+        }
+      }
+
       normalizedParts.push({
         meshName,
         name: partName,
         enName: typeof item.enName === 'string' ? item.enName.trim() : undefined,
         shortTag: typeof item.shortTag === 'string' ? item.shortTag.trim() : undefined,
-        accentColor: typeof item.accentColor === 'string' ? item.accentColor.trim() : undefined,
+        accentColor,
         explodeOffset,
         principle: typeof item.principle === 'string' ? item.principle.trim() : undefined,
         formula: typeof item.formula === 'string' ? item.formula.trim() : undefined,
